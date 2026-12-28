@@ -1,0 +1,6 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    { "name": "spellwire", "runtimeExecutable": "node", "runtimeArgs": ["serve.mjs", "4780"], "port": 4780 }
+  ]
+}

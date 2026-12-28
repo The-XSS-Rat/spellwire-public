@@ -1,0 +1,30 @@
+{
+  "name": "spellwire",
+  "version": "0.7.2",
+  "private": true,
+  "license": "PolyForm-Noncommercial-1.0.0",
+  "type": "module",
+  "description": "Cyber monster-battler where spells are programs and chests are network puzzles",
+  "scripts": {
+    "test": "node build.mjs && node --test \"tests/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit",
+    "build": "node build.mjs",
+    "check": "npm run typecheck && npm test && npm run e2e && npm run hosted && npm run journey",
+    "e2e": "node build.mjs && node tests/e2e/play.mjs",
+    "serve": "node build.mjs && node serve.mjs",
+    "journey": "node build.mjs && node tests/e2e/journey.mjs",
+    "hosted": "node build.mjs && node tests/e2e/hosted.mjs",
+    "start": "node dist/server.cjs",
+    "ai": "node build.mjs && node tools/ai-wizard/play.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/ws": "^8.18.2",
+    "esbuild": "^0.28.2",
+    "playwright": "^1.66.1",
+    "typescript": "^7.1.2"
+  },
+  "dependencies": {
+    "ws": "^8.23.4"
+  }
+}

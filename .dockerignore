@@ -1,0 +1,11 @@
+node_modules
+dist
+report
+.git
+.github
+tests
+docs
+spellwire.html
+*.md
+.claude
+test-results

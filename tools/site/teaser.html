@@ -1,0 +1,381 @@
+<!doctype html>
+<!-- The teaser film is made here, in a browser: clips of the real game cut on the beat of a score that this page writes itself.
+     tools/site/teaser.mjs opens this page, waits for window.__teaser and saves what it returns. Nothing in here is shipped. -->
+<html lang="en-GB">
+<head><meta charset="utf-8"><title>Spellwire teaser</title>
+<style>html, body { margin: 0; background: #000; } canvas { display: block; }</style></head>
+<body>
+<canvas id="c" width="1280" height="720"></canvas>
+<script>
+const W = 1280, H = 720, FPS = 30;
+const BPM = 100, BEAT = 60 / BPM, BAR = 4 * BEAT;        // one bar is 2.4 seconds: every cut falls on a bar
+const BARS = 18, LENGTH = BARS * BAR;                     // 43.2 seconds
+const FONT = 'ui-monospace, "SF Mono", Menlo, Consolas, monospace';
+const CYAN = '#22e3ff', MAG = '#ff2bd6', LIME = '#a6ff3d', AMBER = '#ffb020';
+
+// ------------------------------------------------------------------------------------------------------
+// The score. Written for this film, played by oscillators and noise: D minor, 100 beats a minute.
+// ------------------------------------------------------------------------------------------------------
+const hz = (m) => 440 * Math.pow(2, (m - 69) / 12);
+// one chord per bar from the drop on: Dm, Bb, F, C — as [root, third, fifth] in the octave below middle C
+const CHORDS = [[50, 53, 57], [46, 50, 53], [53, 57, 60], [48, 52, 55]];
+
+function impulse(ctx, seconds, decay) {
+  const n = Math.floor(ctx.sampleRate * seconds), buf = ctx.createBuffer(2, n, ctx.sampleRate);
+  let seed = 12345;
+  const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296 * 2 - 1; };
+  for (let ch = 0; ch < 2; ch++) { const d = buf.getChannelData(ch); for (let i = 0; i < n; i++) d[i] = rnd() * Math.pow(1 - i / n, decay); }
+  return buf;
+}
+function noiseBuffer(ctx, seconds) {
+  const n = Math.floor(ctx.sampleRate * seconds), buf = ctx.createBuffer(1, n, ctx.sampleRate), d = buf.getChannelData(0);
+  let seed = 777;
+  for (let i = 0; i < n; i++) { seed = (seed * 1103515245 + 12345) >>> 0; d[i] = seed / 2147483648 - 1; }
+  return buf;
+}
+
+function score(ctx) {
+  const out = ctx.createGain();
+  const comp = ctx.createDynamicsCompressor();
+  comp.threshold.value = -11; comp.knee.value = 10; comp.ratio.value = 3; comp.attack.value = 0.006; comp.release.value = 0.25;
+  const dry = ctx.createGain(), wetIn = ctx.createGain(), wet = ctx.createGain(), hall = ctx.createConvolver();
+  hall.buffer = impulse(ctx, 3.4, 2.6);
+  wet.gain.value = 0.42;
+  dry.connect(comp); wetIn.connect(hall); hall.connect(wet); wet.connect(comp); comp.connect(out); out.connect(ctx.destination);
+  const noise = noiseBuffer(ctx, 2);
+  const shaper = () => { const s = ctx.createWaveShaper(), c = new Float32Array(1024); for (let i = 0; i < 1024; i++) { const x = i / 512 - 1; c[i] = Math.tanh(3.2 * x); } s.curve = c; return s; };
+  const env = (g, t, a, peak, d, floor = 0.0001) => { g.gain.setValueAtTime(floor, t); g.gain.exponentialRampToValueAtTime(peak, t + a); g.gain.exponentialRampToValueAtTime(floor, t + a + d); };
+  const send = (node, d, w) => { const a = ctx.createGain(); a.gain.value = d; node.connect(a); a.connect(dry); const b = ctx.createGain(); b.gain.value = w; node.connect(b); b.connect(wetIn); };
+
+  /** The big brass-like blast trailers are made of. */
+  const braam = (t, root, dur, level) => {
+    const sh = shaper(), lp = ctx.createBiquadFilter(), g = ctx.createGain();
+    lp.type = 'lowpass'; lp.Q.value = 0.8;
+    lp.frequency.setValueAtTime(140, t); lp.frequency.exponentialRampToValueAtTime(1100, t + 0.22); lp.frequency.exponentialRampToValueAtTime(240, t + dur);
+    env(g, t, 0.05, level, dur);
+    for (const semi of [-12, 0, 7, 12]) for (const cents of [-11, 9]) {
+      const o = ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = hz(root + semi); o.detune.value = cents;
+      const og = ctx.createGain(); og.gain.value = semi === 12 ? 0.12 : semi === -12 ? 0.1 : 0.24; o.connect(og); og.connect(sh); o.start(t); o.stop(t + dur + 0.1);
+    }
+    sh.connect(lp); lp.connect(g); send(g, 0.9, 0.6);
+  };
+  /** A deep drum: a sine that falls, with a slap of noise on top. `tone` raises it for the smaller drums. */
+  const drum = (t, level, tone = 1) => {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.frequency.setValueAtTime(130 * tone, t); o.frequency.exponentialRampToValueAtTime(44 * tone, t + 0.2);
+    env(g, t, 0.003, level * 0.55, 0.55 / tone);
+    o.connect(g); o.start(t); o.stop(t + 0.8);
+    const n = ctx.createBufferSource(), nf = ctx.createBiquadFilter(), ng = ctx.createGain();
+    n.buffer = noise; nf.type = 'lowpass'; nf.frequency.value = 1400 * tone; env(ng, t, 0.002, level * 0.5, 0.11);
+    n.connect(nf); nf.connect(ng); n.start(t); n.stop(t + 0.3);
+    send(g, 1, 0.35); send(ng, 0.8, 0.5);
+  };
+  const tick = (t, level) => {
+    const n = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    n.buffer = noise; f.type = 'highpass'; f.frequency.value = 5200; env(g, t, 0.001, level * 2.4, 0.05);
+    n.connect(f); f.connect(g); n.start(t, 0.3); n.stop(t + 0.1); send(g, 1, 0.15);
+  };
+  /** Noise that climbs: the breath before a hit. */
+  const riser = (t, dur, level) => {
+    const n = ctx.createBufferSource(), f = ctx.createBiquadFilter(), g = ctx.createGain();
+    n.buffer = noise; n.loop = true; f.type = 'bandpass'; f.Q.value = 1.4;
+    f.frequency.setValueAtTime(300, t); f.frequency.exponentialRampToValueAtTime(7000, t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(level, t + dur); g.gain.setValueAtTime(0.0001, t + dur + 0.01);
+    n.connect(f); f.connect(g); n.start(t); n.stop(t + dur + 0.05); send(g, 0.8, 0.5);
+  };
+  /** Short bowed notes: the ostinato that drives the film. */
+  const pluck = (t, m, level) => {
+    const lp = ctx.createBiquadFilter(), g = ctx.createGain();
+    lp.type = 'lowpass'; lp.frequency.setValueAtTime(5200, t); lp.frequency.exponentialRampToValueAtTime(1300, t + 0.16); lp.Q.value = 1.2;
+    env(g, t, 0.006, level * 2.2, 0.17);
+    for (const cents of [-7, 7]) { const o = ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = hz(m); o.detune.value = cents; o.connect(lp); o.start(t); o.stop(t + 0.25); }
+    lp.connect(g); send(g, 0.8, 0.3);
+  };
+  /** Held strings under everything. */
+  const pad = (t, dur, notes, level) => {
+    const lp = ctx.createBiquadFilter(), g = ctx.createGain();
+    lp.type = 'lowpass'; lp.frequency.setValueAtTime(900, t); lp.frequency.linearRampToValueAtTime(3200, t + dur * 0.7);
+    level *= 1.7;
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(level, t + 0.5); g.gain.setValueAtTime(level, t + dur - 0.3); g.gain.linearRampToValueAtTime(0.0001, t + dur + 0.25);
+    for (const m of notes) for (const cents of [-9, 0, 8]) { const o = ctx.createOscillator(); o.type = 'sawtooth'; o.frequency.value = hz(m); o.detune.value = cents; const og = ctx.createGain(); og.gain.value = 0.11; o.connect(og); og.connect(lp); o.start(t); o.stop(t + dur + 0.4); }
+    lp.connect(g); send(g, 0.6, 0.7);
+  };
+  const bass = (t, dur, m, level) => {
+    const g = ctx.createGain(), lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass'; lp.frequency.value = 420;
+    level *= 0.6;
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(level, t + 0.04); g.gain.setValueAtTime(level, t + dur - 0.08); g.gain.linearRampToValueAtTime(0.0001, t + dur);
+    // an octave below the chord, not two: small speakers have nothing to say below 60 Hz, and it would only eat the headroom
+    const a = ctx.createOscillator(); a.type = 'sine'; a.frequency.value = hz(m - 12);
+    const b = ctx.createOscillator(); b.type = 'sawtooth'; b.frequency.value = hz(m - 12); const bg = ctx.createGain(); bg.gain.value = 0.5;
+    a.connect(g); b.connect(bg); bg.connect(lp); lp.connect(g); a.start(t); b.start(t); a.stop(t + dur + 0.05); b.stop(t + dur + 0.05);
+    send(g, 1, 0.05);
+  };
+  /** The tune: a horn-like voice with a little vibrato. */
+  const lead = (t, dur, m, level) => {
+    const lp = ctx.createBiquadFilter(), g = ctx.createGain(), lfo = ctx.createOscillator(), lg = ctx.createGain();
+    lp.type = 'lowpass'; lp.frequency.value = 3400; lp.Q.value = 0.7;
+    level *= 2;
+    g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(level, t + 0.07); g.gain.setValueAtTime(level * 0.85, t + Math.max(0.08, dur - 0.12)); g.gain.linearRampToValueAtTime(0.0001, t + dur + 0.18);
+    lfo.frequency.value = 5.4; lg.gain.value = 7; lfo.connect(lg); lfo.start(t); lfo.stop(t + dur + 0.3);
+    for (const [type, semi, vol] of [['sawtooth', 0, 0.5], ['square', 0, 0.16], ['sawtooth', -12, 0.3]]) {
+      const o = ctx.createOscillator(); o.type = type; o.frequency.value = hz(m + semi); lg.connect(o.detune);
+      const og = ctx.createGain(); og.gain.value = vol; o.connect(og); og.connect(lp); o.start(t); o.stop(t + dur + 0.3);
+    }
+    lp.connect(g); send(g, 0.7, 0.75);
+  };
+
+  const at = (bar, beat = 0) => bar * BAR + beat * BEAT;
+  // how loud each part of the film is: it builds, steps back for the chest, and comes back for the party
+  const loud = (bar, v) => out.gain.setTargetAtTime(v, at(bar), 0.05);
+  out.gain.value = 0.8; loud(2, 0.72); loud(5, 0.82); loud(6, 1); loud(9, 0.5); loud(11, 1); loud(15, 1);
+  // bars 0–1: the title. One blast, a low breath, two slow drums, and the climb into the first cut.
+  braam(at(0), 38, 4.4, 0.55);
+  bass(at(0), 2 * BAR, 50, 0.2);
+  drum(at(1, 0), 0.8); drum(at(1, 2), 0.9); drum(at(1, 3), 0.7, 1.5); drum(at(1, 3.5), 0.8, 1.5);
+  riser(at(1), BAR, 0.22);
+
+  // bars 2–14: the game. Intensity per bar: 1 = ostinato and drums, 2 = + strings, 3 = + the tune, 0.5 = the quiet bars of the chest.
+  const LEVEL = [0, 0, 1, 1, 1, 2, 3, 3, 3, 0.5, 0.5, 3, 3, 3, 3];
+  const OST = [0, 0, 1, 0, 2, 0, 1, 0, 0, 0, 1, 0, 2, 0, 3, 2];   // which chord note each sixteenth plays (3 = the octave)
+  // the tune, four bars long, as [beat, length in beats, note]; it starts on D and comes home to D
+  const TUNE = [
+    [[0, 1.5, 74], [1.5, 0.5, 77], [2, 2, 81]],
+    [[0, 1, 79], [1, 1, 77], [2, 2, 74]],
+    [[0, 1.5, 77], [1.5, 0.5, 81], [2, 2, 84]],
+    [[0, 1, 82], [1, 1, 81], [2, 1, 79], [3, 1, 76]],
+  ];
+  const CUTS = [2, 4, 6, 9, 11];   // bars on which the film cuts to a new scene
+  let tuneBar = 0;
+  for (let bar = 2; bar <= 14; bar++) {
+    const lv = LEVEL[bar], ch = CHORDS[(bar - 2) % 4], t = at(bar);
+    if (CUTS.includes(bar)) { braam(t, ch[0] - 12, 1.5, 0.3); drum(t, 1); }
+    const vol = lv >= 1 ? 1 : 0.55;
+    for (let s = 0; s < 16; s++) {
+      const n = OST[s] === 3 ? ch[0] + 12 : ch[OST[s]];
+      pluck(t + s * BEAT / 4, n + (lv >= 3 && s % 4 === 2 ? 12 : 0), (s % 4 === 0 ? 0.3 : 0.19) * vol);
+    }
+    bass(t, BAR, ch[0], lv >= 1 ? 0.24 : 0.14);
+    if (lv >= 1) {
+      drum(t, 0.95); drum(at(bar, 1.5), 0.6); drum(at(bar, 2), 0.85); drum(at(bar, 3.5), 0.5, 1.6);
+      drum(at(bar, 0.75), 0.4, 1.9); drum(at(bar, 2.75), 0.4, 1.9);
+    } else drum(at(bar, 0), 0.5);
+    if (lv >= 2) { pad(t, BAR, [ch[0] + 12, ch[1] + 12, ch[2] + 12], 0.34); for (const b of [1, 3]) tick(at(bar, b), 0.12); }
+    if (lv >= 3) {
+      for (const [b, len, m] of TUNE[tuneBar % 4]) lead(at(bar, b), len * BEAT, m, bar >= 11 ? 0.3 : 0.24);
+      if (bar >= 11) pad(t, BAR, [ch[0] + 24, ch[2] + 24], 0.16);   // the last scene: an octave of light on top
+      for (const b of [0.5, 1.5, 2.5, 3.5]) tick(at(bar, b), 0.1);
+      tuneBar++;
+    } else tuneBar = 0;
+    if (bar === 5 || bar === 10 || bar === 14) { riser(t, BAR, 0.24); for (let k = 0; k < 8; k++) drum(at(bar, 3 + k / 8), 0.3 + k * 0.07, 1.7); }
+  }
+  // bars 15–17: the end card. Everything lands on D and rings out.
+  braam(at(15), 38, 6.5, 0.6);
+  drum(at(15), 1); drum(at(15, 0.25), 0.8, 0.8);
+  pad(at(15), 2.4 * BAR, [62, 65, 69, 74], 0.36);
+  lead(at(15), 3.5 * BEAT, 74, 0.3); lead(at(15, 4), 6 * BEAT, 86, 0.2);
+  bass(at(15), 2.5 * BAR, 50, 0.26);
+  drum(at(16), 0.95); drum(at(16, 2), 0.7); drum(at(17), 0.9);
+  return out;
+}
+
+/** Plays the score into a buffer first, so its loudness is known and the film gets it at one fixed level. */
+async function renderScore() {
+  const rate = 48000;
+  const off = new OfflineAudioContext(2, Math.ceil(rate * (LENGTH + 0.4)), rate);
+  score(off);
+  const buf = await off.startRendering();
+  let peak = 0;
+  for (let ch = 0; ch < 2; ch++) { const d = buf.getChannelData(ch); for (let i = 0; i < d.length; i++) { const a = Math.abs(d[i]); if (a > peak) peak = a; } }
+  const gain = peak > 0 ? 0.89 / peak : 1;
+  // a short fade at both ends, and the loudness of every bar for whoever checks the mix without ears
+  const bars = [];
+  const fade = Math.floor(rate * 0.02), tail = Math.floor(rate * 1.6);
+  for (let ch = 0; ch < 2; ch++) {
+    const d = buf.getChannelData(ch);
+    for (let i = 0; i < d.length; i++) {
+      let g = gain;
+      if (i < fade) g *= i / fade;
+      if (i > d.length - tail) g *= (d.length - i) / tail;
+      d[i] *= g;
+    }
+  }
+  const d0 = buf.getChannelData(0), per = Math.floor(rate * BAR);
+  const db = (d, from, to) => { let s = 0; for (let i = from; i < to && i < d.length; i++) s += d[i] * d[i]; return Math.round(20 * Math.log10(Math.sqrt(s / (to - from)) + 1e-9) * 10) / 10; };
+  for (let b = 0; b < BARS; b++) bars.push(db(d0, b * per, (b + 1) * per));
+  // and how the sound is spread over low, middle and high, for the same reason
+  const bands = {};
+  for (const [name, lo, hi] of [['below 60 Hz', 0, 60], ['60–250', 60, 250], ['250–2000', 250, 2000], ['above 2000', 2000, 0]]) {
+    const o = new OfflineAudioContext(1, buf.length, rate), src = o.createBufferSource();
+    src.buffer = buf;
+    let node = src;
+    for (let k = 0; k < 2; k++) {
+      if (lo) { const f = o.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = lo; node.connect(f); node = f; }
+      if (hi) { const f = o.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = hi; node.connect(f); node = f; }
+    }
+    node.connect(o.destination); src.start();
+    const r = await o.startRendering();
+    bands[name] = db(r.getChannelData(0), 0, r.length);
+  }
+  return { buf, peak: Math.round(peak * 1000) / 1000, bars, bands };
+}
+
+// ------------------------------------------------------------------------------------------------------
+// The pictures. Each scene is a clip of the game with one line of words; cuts fall on bars.
+// ------------------------------------------------------------------------------------------------------
+const canvas = document.getElementById('c'), g = canvas.getContext('2d');
+const scan = document.createElement('canvas'); scan.width = 4; scan.height = 4;
+{ const s = scan.getContext('2d'); s.fillStyle = 'rgba(0,0,0,0.20)'; s.fillRect(0, 2, 4, 1); }
+
+function glowText(text, x, y, size, colour, align = 'left', blur = 22, weight = 800) {
+  g.font = `${weight} ${size}px ${FONT}`; g.textAlign = align; g.textBaseline = 'alphabetic';
+  g.shadowColor = colour; g.shadowBlur = blur; g.fillStyle = colour; g.fillText(text, x, y);
+  g.shadowBlur = 0; g.fillStyle = 'rgba(255,255,255,0.9)'; g.globalAlpha *= 0.35; g.fillText(text, x, y); g.globalAlpha /= 0.35;
+}
+function spaced(text, x, y, size, gap, colourOf) {
+  // wide letter-spacing, like the logo in the game
+  g.font = `800 ${size}px ${FONT}`;
+  const widths = [...text].map((c) => g.measureText(c).width + gap);
+  let cx = x - (widths.reduce((a, b) => a + b, 0) - gap) / 2;
+  [...text].forEach((c, i) => { g.textAlign = 'left'; const col = colourOf(i); g.shadowColor = col; g.shadowBlur = 30; g.fillStyle = col; g.fillText(c, cx, y); cx += widths[i]; });
+  g.shadowBlur = 0;
+}
+function grid(t, alpha) {
+  // the floor of the title cards: a grid that runs towards you
+  g.save(); g.globalAlpha = alpha; g.strokeStyle = CYAN; g.lineWidth = 1;
+  const horizon = H * 0.56, shift = (t * 0.55) % 1;
+  for (let i = 0; i < 16; i++) { const k = (i + shift) / 16, y = horizon + (H - horizon) * k * k; g.globalAlpha = alpha * k; g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); }
+  g.globalAlpha = alpha * 0.5;
+  for (let i = -14; i <= 14; i++) { g.beginPath(); g.moveTo(W / 2 + i * 26, horizon); g.lineTo(W / 2 + i * 190, H); g.stroke(); }
+  g.restore();
+}
+function vignette() {
+  const v = g.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, H * 0.9);
+  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,0.62)');
+  g.fillStyle = v; g.fillRect(0, 0, W, H);
+  g.fillStyle = g.createPattern(scan, 'repeat'); g.fillRect(0, 0, W, H);
+}
+function titleCard(t, k) {
+  // k runs 0 → 1 over the card
+  g.fillStyle = '#04060c'; g.fillRect(0, 0, W, H);
+  const halo = g.createRadialGradient(W / 2, H * 0.42, 10, W / 2, H * 0.42, 620);
+  halo.addColorStop(0, 'rgba(34,227,255,0.20)'); halo.addColorStop(0.5, 'rgba(255,43,214,0.08)'); halo.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = halo; g.fillRect(0, 0, W, H);
+  grid(t, Math.min(1, k * 3) * 0.5);
+  const appear = Math.min(1, t / 0.5);
+  g.save(); g.globalAlpha = appear;
+  const jitter = t < 0.5 ? (Math.sin(t * 190) * 14) * (1 - appear) : 0;
+  spaced('SPELLWIRE', W / 2 + jitter, H * 0.44, 112, 22, (i) => (i < 5 ? CYAN : MAG));
+  g.restore();
+  if (t > 1.5) { g.save(); g.globalAlpha = Math.min(1, (t - 1.5) / 0.5); const line = 'SPELLS ARE PROGRAMS.'; glowText(line.slice(0, Math.ceil((t - 1.5) * 26)), W / 2, H * 0.58, 30, '#ffffff', 'center', 12, 600); g.restore(); }
+}
+function endCard(t) {
+  g.fillStyle = '#04060c'; g.fillRect(0, 0, W, H);
+  const halo = g.createRadialGradient(W / 2, H * 0.4, 10, W / 2, H * 0.4, 680);
+  halo.addColorStop(0, 'rgba(255,43,214,0.20)'); halo.addColorStop(0.5, 'rgba(34,227,255,0.10)'); halo.addColorStop(1, 'rgba(0,0,0,0)');
+  g.fillStyle = halo; g.fillRect(0, 0, W, H);
+  grid(t, 0.5);
+  const punch = 1 + Math.max(0, 0.08 * (1 - t / 0.35));
+  g.save(); g.translate(W / 2, H * 0.36); g.scale(punch, punch); spaced('SPELLWIRE', 0, 0, 104, 20, (i) => (i < 5 ? CYAN : MAG)); g.restore();
+  const lines = [[1.2, 'SPELLS ARE PROGRAMS. CHESTS ARE NETWORKS.', 27, '#ffffff', 0.5], [2.4, '18 LESSONS  ·  12 MONSTERS  ·  10 CHESTS  ·  PARTIES OF 4', 20, LIME, 0.6], [3.6, 'FOR MEMBERS OF THE XSS RAT', 22, AMBER, 0.72]];
+  for (const [from, text, size, colour, y] of lines) if (t > from) { g.save(); g.globalAlpha = Math.min(1, (t - from) / 0.45); glowText(text, W / 2, H * y, size, colour, 'center', 14, 600); g.restore(); }
+  const out = LENGTH - 15 * BAR - 1.3;
+  if (t > out) { g.fillStyle = `rgba(0,0,0,${Math.min(1, (t - out) / 1.2)})`; g.fillRect(0, 0, W, H); }
+}
+function caption(text, t, colour) {
+  const shown = text.slice(0, Math.ceil(t * 38));
+  const band = g.createLinearGradient(0, H - 190, 0, H);
+  band.addColorStop(0, 'rgba(0,0,0,0)'); band.addColorStop(1, 'rgba(0,0,0,0.86)');
+  g.fillStyle = band; g.fillRect(0, H - 190, W, 190);
+  g.fillStyle = colour; g.shadowColor = colour; g.shadowBlur = 16; g.fillRect(56, H - 96, 6, 44); g.shadowBlur = 0;
+  glowText(shown + (t * 38 < text.length && Math.floor(t * 12) % 2 ? '▌' : ''), 80, H - 62, 38, colour, 'left', 18);
+}
+
+async function clip(name) {
+  const v = document.createElement('video');
+  v.muted = true; v.preload = 'auto'; v.src = `/clips/${name}.webm`;
+  await new Promise((ok, bad) => { v.addEventListener('loadeddata', ok, { once: true }); v.addEventListener('error', () => bad(new Error(`clip ${name} did not load`)), { once: true }); });
+  return v;
+}
+const seek = (v, t) => new Promise((ok) => { v.addEventListener('seeked', ok, { once: true }); v.currentTime = t; });
+
+window.__teaser = (async () => {
+  const marks = await (await fetch('/clips/marks.json')).json();
+  const music = await renderScore();
+  const names = ['academy', 'spellbook', 'fight', 'chest', 'party'];
+  const vids = Object.fromEntries(await Promise.all(names.map(async (n) => [n, await clip(n)])));
+  const world2 = await clip('party');   // the party clip is shown twice: meeting in the world, then the fight
+  // [first bar, bars, clip, where in the clip it starts (seconds), how fast it plays, the words, their colour]
+  const scenes = [
+    { bar: 2, bars: 2, v: vids.academy, from: marks.academy.from + 0.4, rate: (marks.academy.to - marks.academy.from - 0.4) / (2 * BAR), text: 'LEARN ONE IDEA AT A TIME', colour: CYAN },
+    { bar: 4, bars: 2, v: vids.spellbook, from: marks.spellbook.from, rate: (marks.spellbook.to - marks.spellbook.from) / (2 * BAR), text: 'WRITE YOUR OWN SPELLS', colour: LIME },
+    { bar: 6, bars: 3, v: vids.fight, from: marks.fight.from + 0.6, rate: 1.15, text: 'THEN CAST THEM', colour: MAG },
+    { bar: 9, bars: 2, v: vids.chest, from: marks.chest.from + 0.6, rate: (marks.chest.to - marks.chest.from - 0.6) / (2 * BAR), text: 'OPEN CHESTS BY REPAIRING NETWORKS', colour: AMBER },
+    { bar: 11, bars: 1.5, v: world2, from: marks.party.from, rate: (marks.party.fight - marks.party.from - 0.4) / (1.5 * BAR), text: 'MEET OTHER MEMBERS', colour: CYAN },
+    { bar: 12.5, bars: 2.5, v: vids.party, from: marks.party.fight + 1.2, rate: 1.2, text: 'FIGHT TOGETHER. NEVER EACH OTHER.', colour: LIME },
+  ];
+  for (const s of scenes) { s.v.playbackRate = Math.max(0.5, Math.min(4, s.rate)); await seek(s.v, s.from); }
+
+  const ac = new AudioContext({ sampleRate: 48000 });
+  const dest = ac.createMediaStreamDestination();
+  const src = ac.createBufferSource(); src.buffer = music.buf; src.connect(dest);
+  const stream = new MediaStream([...canvas.captureStream(FPS).getVideoTracks(), ...dest.stream.getAudioTracks()]);
+  const mime = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus'].find((m) => MediaRecorder.isTypeSupported(m));
+  const rec = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 1_500_000, audioBitsPerSecond: 128_000 });
+  const chunks = [];
+  rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+  const stopped = new Promise((ok) => { rec.onstop = ok; });
+
+  let poster = '';
+  let frames = 0;
+  const frame = (t) => {
+    frames++;
+    if (t < 2 * BAR) titleCard(t, t / (2 * BAR));
+    else if (t >= 15 * BAR) endCard(t - 15 * BAR);
+    else {
+      const s = scenes.findLast((q) => t >= q.bar * BAR);
+      const local = t - s.bar * BAR, len = s.bars * BAR;
+      if (s.v.paused && !s.started) { s.started = true; void s.v.play(); }
+      for (const o of scenes) if (o !== s && o.started && !o.v.paused) o.v.pause();
+      // a slow push in, so even a still panel moves
+      const zoom = 1.02 + 0.035 * (local / len);
+      g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+      g.save(); g.translate(W / 2, H / 2); g.scale(zoom, zoom); g.drawImage(s.v, -W / 2, -H / 2, W, H); g.restore();
+      vignette();
+      caption(s.text, Math.max(0, local - 0.25), s.colour);
+      // every cut flashes for a moment, on the drum
+      if (local < 0.22) { g.fillStyle = `rgba(255,255,255,${0.55 * (1 - local / 0.22)})`; g.fillRect(0, 0, W, H); }
+    }
+    // the bar across the bottom: how far the film is
+    g.fillStyle = 'rgba(34,227,255,0.85)'; g.fillRect(0, H - 3, W * Math.min(1, t / LENGTH), 3);
+  };
+
+  // the still picture the page shows before the film plays: the fight, with the name over it
+  await seek(vids.fight, marks.fight.from + 3.4);
+  g.drawImage(vids.fight, 0, 0, W, H); vignette();
+  g.fillStyle = 'rgba(2,4,9,0.45)'; g.fillRect(0, 0, W, H);
+  spaced('SPELLWIRE', W / 2, H * 0.5, 104, 20, (i) => (i < 5 ? CYAN : MAG));
+  glowText('SPELLS ARE PROGRAMS. CHESTS ARE NETWORKS.', W / 2, H * 0.62, 25, '#ffffff', 'center', 12, 600);
+  poster = canvas.toDataURL('image/jpeg', 0.86);
+  await seek(vids.fight, marks.fight.from + 0.6);
+
+  titleCard(0, 0);
+  rec.start(500);
+  const t0 = ac.currentTime + 0.12;
+  src.start(t0);
+  await new Promise((done) => {
+    const loop = () => { const t = ac.currentTime - t0; if (t >= LENGTH) { done(); return; } frame(Math.max(0, t)); requestAnimationFrame(loop); };
+    requestAnimationFrame(loop);
+  });
+  rec.stop();
+  await stopped;
+  for (const s of scenes) s.v.pause();
+  const blob = new Blob(chunks, { type: 'video/webm' });
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let b64 = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) b64 += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return { video: btoa(b64), poster, mime, seconds: LENGTH, frames, peak: music.peak, bars: music.bars, bands: music.bands };
+})();
+</script>
+</body>
+</html>
